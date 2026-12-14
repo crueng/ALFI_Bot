@@ -1,0 +1,534 @@
+"""Discord-Tickets mit Webhook, privaten Kanälen und Abschlussbericht."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import logging
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+import discord
+
+LOG = logging.getLogger("tickets")
+HOOK_NAME = "Ticket-Support"
+PURPLE = 0x8556E9
+GREEN = 0x20996B
+
+
+@dataclass(frozen=True)
+class Config:
+    ticket_channel_id: int
+    ticket_category_id: int
+    archive_channel_id: int
+    admin_id: int
+    database: Path
+
+
+def parse_args(argv: list[str] | None = None) -> Config:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    for flag, help_text in (
+        ("ticket-channel-id", "Textkanal für den Button „Ticket erstellen“"),
+        ("ticket-category-id", "Kategorie für offene Tickets"),
+        ("archive-channel-id", "Textkanal für Abschlussberichte"),
+        ("admin-id", "ID der berechtigten Rolle oder des berechtigten Mitglieds"),
+    ):
+        parser.add_argument("--" + flag, type=int, required=True, metavar="ID", help=help_text)
+    parser.add_argument(
+        "--database",
+        type=Path,
+        default=Path(__file__).with_name("tickets.sqlite3"),
+        help="SQLite-Datei für IDs und Ticketnummern",
+    )
+    args = parser.parse_args(argv)
+    ids = [v for k, v in vars(args).items() if k.endswith("_id")]
+    if not all(0 < value < 2**63 for value in ids) or len(set(ids)) != 4:
+        parser.error("Bitte vier unterschiedliche, positive Discord-IDs angeben.")
+    return Config(**vars(args))
+
+
+def connect_db(path: Path) -> sqlite3.Connection:
+    # Einzelne Statements werden sofort gespeichert. Keine Transaktion über ein await.
+    db = sqlite3.connect(path, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS panels (
+            channel_id INTEGER PRIMARY KEY,
+            webhook_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tickets (
+            number INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            owner_id INTEGER NOT NULL,
+            channel_id INTEGER UNIQUE,
+            message_id INTEGER UNIQUE,
+            archive_id INTEGER,
+            report_id INTEGER
+        );
+    """)
+    return db
+
+
+class Notice(Exception):
+    """Diese Meldung darf Discord dem Benutzer privat anzeigen."""
+
+
+def field_value(value: str, label: str, limit: int) -> str:
+    value = value.strip()
+    if not any(c.isprintable() and not c.isspace() for c in value) or len(value) > limit:
+        raise Notice(f"Bitte fülle das Feld ‚{label}‘ aus (maximal {limit} Zeichen).")
+    return value
+
+
+def error_text(error: Exception) -> str:
+    if isinstance(error, Notice):
+        return str(error)
+    # Keine Payloads, URLs, Tokens oder Formulareingaben ins Log schreiben.
+    if isinstance(error, discord.HTTPException):
+        LOG.error("Discord HTTP %s, Fehlercode %s", error.status, error.code)
+        return f"Discord-Fehler {error.code}. Bitte die Kanalrechte prüfen und erneut versuchen."
+    LOG.error("Fehler bei der Ticketverarbeitung (%s)", type(error).__name__)
+    return "Die Aktion ist fehlgeschlagen. Bitte versuche es erneut oder informiere das Team."
+
+
+async def notify_error(interaction: discord.Interaction, error: Exception) -> None:
+    text = error_text(error)
+    if interaction.response.is_done():
+        await interaction.edit_original_response(content=text)
+    else:
+        await interaction.response.send_message(text, ephemeral=True)
+
+
+def panel_embed() -> discord.Embed:
+    return discord.Embed(
+        title="Wie können wir dir helfen?",
+        description=(
+            "Klicke auf **Ticket erstellen** und beschreibe dein Problem. "
+            "Du erhältst einen privaten Kanal für das Gespräch mit dem Team.\n\n"
+            "Nach dem Abschluss wird der Kanal gelöscht. Im Archiv bleiben "
+            "der Titel, die Beteiligten, die Zeitpunkte und der Abschlussbericht."
+        ),
+        colour=PURPLE,
+    )
+
+
+def ticket_embed(number: int, owner_id: int, subject: str, problem: str) -> discord.Embed:
+    embed = discord.Embed(title=subject, description=problem, colour=PURPLE)
+    embed.set_author(name=f"Ticket #{number:04d} · Offen")
+    embed.add_field(name="Erstellt von", value=f"<@{owner_id}>")
+    embed.set_footer(text="Nur die Administration kann dieses Ticket schließen.")
+    return embed
+
+
+def archive_embed(row: sqlite3.Row, subject: str, admin_id: int, report: str) -> discord.Embed:
+    opened = discord.utils.snowflake_time(row["channel_id"])
+    closed = discord.utils.utcnow()
+    embed = discord.Embed(title=subject, description=f"**Abschlussbericht**\n{report}", colour=GREEN)
+    embed.set_author(name=f"Ticket #{row['number']:04d} · Geschlossen")
+    embed.add_field(
+        name="Erstellt von", value=f"<@{row['owner_id']}>\n{discord.utils.format_dt(opened, 'f')}"
+    )
+    embed.add_field(name="Geschlossen von", value=f"<@{admin_id}>\n{discord.utils.format_dt(closed, 'f')}")
+    return embed
+
+
+class PersistentView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    async def on_error(self, interaction, error, item):
+        await notify_error(interaction, error)
+
+
+class PanelView(PersistentView):
+    @discord.ui.button(
+        label="Ticket erstellen",
+        emoji="🎫",
+        style=discord.ButtonStyle.primary,
+        custom_id="support:create:v1",
+    )
+    async def create(self, interaction: discord.Interaction[TicketBot], button: discord.ui.Button):
+        bot = interaction.client
+        bot.check_panel(interaction, interaction.message.id)
+        await interaction.response.send_modal(NewTicket(interaction))
+
+
+class TicketView(PersistentView):
+    @discord.ui.button(
+        label="Ticket schließen", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="support:close:v1"
+    )
+    async def close_ticket(self, interaction: discord.Interaction[TicketBot], button: discord.ui.Button):
+        bot = interaction.client
+        message = interaction.message
+        row = bot.check_ticket(interaction, message.id)
+        if row["report_id"] is not None:
+            # Ein früherer Löschversuch ist gescheitert. Keinen zweiten Bericht anlegen.
+            await bot.finish_ticket(interaction, message.id)
+            return
+        if not message.embeds or not message.embeds[0].title:
+            raise Notice("Der ursprüngliche Tickettitel fehlt. Der Kanal bleibt erhalten.")
+        await interaction.response.send_modal(CloseTicket(interaction, message.embeds[0].title))
+
+
+class TicketForm(discord.ui.Modal):
+    def __init__(self, source: discord.Interaction):
+        super().__init__(timeout=600)
+        self.actor_id = source.user.id
+        self.source_channel_id = source.channel_id
+        self.source_message_id = source.message.id
+
+    def check_origin(self, interaction: discord.Interaction) -> None:
+        if self.actor_id != interaction.user.id or self.source_channel_id != interaction.channel_id:
+            raise Notice("Dieses Formular gehört zu einem anderen Benutzer oder Kanal.")
+
+    async def on_error(self, interaction, error):
+        await notify_error(interaction, error)
+        self.stop()
+
+
+class NewTicket(TicketForm, title="Ticket erstellen"):
+    subject = discord.ui.Label(
+        text="Titel",
+        component=discord.ui.TextInput(placeholder="Worum geht es?", required=True, max_length=100),
+    )
+    problem = discord.ui.Label(
+        text="Problembeschreibung",
+        component=discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=2000,
+            placeholder="Was ist passiert? Was hast du schon versucht?",
+        ),
+    )
+
+    async def on_submit(self, interaction: discord.Interaction[TicketBot]):
+        self.check_origin(interaction)
+        bot = interaction.client
+        bot.check_panel(interaction, self.source_message_id)
+        title = field_value(self.subject.component.value, "Titel", 100)
+        details = field_value(self.problem.component.value, "Problembeschreibung", 2000)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        channel = await bot.create_ticket(interaction.user, title, details)
+        await interaction.edit_original_response(
+            content=f"Dein Ticket ist bereit. Öffne {channel.mention}."
+        )
+
+
+class CloseTicket(TicketForm, title="Ticket schließen"):
+    report = discord.ui.Label(
+        text="Abschlussbericht",
+        description="Der Bericht kommt ins Archiv. Der Kanal und der gesamte Chat werden gelöscht.",
+        component=discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            required=True,
+            max_length=1000,
+            placeholder="Wie wurde das Anliegen geklärt?",
+        ),
+    )
+
+    def __init__(self, source: discord.Interaction, subject: str):
+        super().__init__(source)
+        self.subject = subject
+
+    async def on_submit(self, interaction: discord.Interaction[TicketBot]):
+        self.check_origin(interaction)
+        text = field_value(self.report.component.value, "Abschlussbericht", 1000)
+        await interaction.client.finish_ticket(interaction, self.source_message_id, self.subject, text)
+
+
+def require_permissions(channel, *names: str) -> None:
+    perms = channel.permissions_for(channel.guild.me)
+    missing = [key for key in names if not getattr(perms, key)]
+    if missing:
+        raise Notice(f"Dem Bot fehlen in „{channel.name}“ die Rechte {', '.join(missing)}.")
+
+
+class TicketBot(discord.Client):
+    def __init__(self, config: Config, db: sqlite3.Connection):
+        # Keine Nachrichtenereignisse, kein Message Content und kein Mitgliedercache nötig.
+        super().__init__(
+            intents=discord.Intents(guilds=True),
+            allowed_mentions=discord.AllowedMentions.none(),
+            max_messages=None,
+        )
+        self.cfg = config
+        self.db = db
+        self.guild_id = None
+        self.admin = None
+        self.panel_id = None
+        self.busy: set[int] = set()
+        self.init_lock = asyncio.Lock()
+        self.startup_failed = False
+
+    async def setup_hook(self):
+        self.add_view(PanelView())
+        self.add_view(TicketView())
+
+    async def on_ready(self):
+        async with self.init_lock:
+            self.panel_id = None
+            try:
+                await self.initialize()
+            except (Notice, discord.DiscordException, sqlite3.Error, OSError, ValueError) as exc:
+                self.startup_failed = True
+                LOG.error("Start fehlgeschlagen. %s", error_text(exc))
+                await self.close()
+
+    async def initialize(self):
+        panel = self.get_channel(self.cfg.ticket_channel_id)
+        category = self.get_channel(self.cfg.ticket_category_id)
+        archive = self.get_channel(self.cfg.archive_channel_id)
+        if not isinstance(panel, discord.TextChannel):
+            raise Notice("Der Ticketkanal fehlt oder ist kein sichtbarer Textkanal.")
+        if not isinstance(category, discord.CategoryChannel):
+            raise Notice("Die Ticketkategorie fehlt oder ist keine sichtbare Kategorie.")
+        if not isinstance(archive, discord.TextChannel):
+            raise Notice("Das Ticketarchiv fehlt oder ist kein sichtbarer Textkanal.")
+        guild = panel.guild
+        if category.guild.id != guild.id or archive.guild.id != guild.id:
+            raise Notice("Ticketkanal, Kategorie und Archiv müssen zum selben Server gehören.")
+        require_permissions(panel, "view_channel", "manage_webhooks")
+        require_permissions(category, "view_channel", "manage_channels")
+        require_permissions(archive, "view_channel", "send_messages", "embed_links", "read_message_history")
+        if archive.permissions_for(guild.default_role).view_channel:
+            LOG.warning("Das Ticketarchiv ist für @everyone sichtbar. Bitte die Kanalrechte prüfen.")
+
+        admin = guild.get_role(self.cfg.admin_id)
+        if admin is None:
+            try:
+                admin = await guild.fetch_member(self.cfg.admin_id)
+            except discord.NotFound as exc:
+                raise Notice(
+                    "Die Administrator-ID gehört hier zu keiner Rolle und keinem Mitglied."
+                ) from exc
+            if admin.bot:
+                raise Notice("Bitte eine menschliche Person oder eine Rolle als Administrator wählen.")
+        elif admin.is_default():
+            raise Notice("@everyone darf keine Tickets schließen.")
+
+        self.guild_id, self.admin = guild.id, admin
+        self.panel_id = await self.publish_panel(panel)
+        kind = "Rolle" if isinstance(admin, discord.Role) else "Mitglied"
+        LOG.info("Ticketsystem bereit auf Server %s. Administrator ist %s %s.", guild.id, kind, admin.id)
+
+    async def publish_panel(self, channel: discord.TextChannel) -> int:
+        saved = self.db.execute("SELECT * FROM panels WHERE channel_id=?", (channel.id,)).fetchone()
+        hooks = await channel.webhooks()
+        # Nur den eigenen Webhook verwenden, niemals einen fremden mit gleichem Namen.
+        own = [
+            hook
+            for hook in hooks
+            if hook.type == discord.WebhookType.incoming
+            and hook.token
+            and hook.user
+            and hook.user.id == self.user.id
+        ]
+        hook = next((h for h in own if saved and h.id == saved["webhook_id"]), None)
+        if hook is None:
+            hook = next((h for h in own if h.name == HOOK_NAME), None)
+        if hook is None:
+            hook = await channel.create_webhook(name=HOOK_NAME, reason="Ticketformular")
+
+        embed, view = panel_embed(), PanelView()
+        if saved and saved["webhook_id"] == hook.id:
+            try:
+                msg = await hook.edit_message(saved["message_id"], embed=embed, view=view)
+                return msg.id
+            except discord.NotFound as exc:
+                if exc.code != 10008:  # Nur eine gelöschte Nachricht ersetzen.
+                    raise
+        msg = await hook.send(embed=embed, view=view, wait=True)
+        self.db.execute("INSERT OR REPLACE INTO panels VALUES (?, ?, ?)", (channel.id, hook.id, msg.id))
+        return msg.id
+
+    def check_panel(self, interaction, message_id: int) -> None:
+        if (
+            self.panel_id is None
+            or message_id != self.panel_id
+            or interaction.channel_id != self.cfg.ticket_channel_id
+            or interaction.guild_id != self.guild_id
+            or not isinstance(interaction.user, discord.Member)
+        ):
+            raise Notice("Bitte nutze den aktuellen Button im Ticketkanal.")
+
+    def check_ticket(self, interaction, message_id: int) -> sqlite3.Row:
+        member = interaction.user
+        if (
+            self.panel_id is None
+            or interaction.guild_id != self.guild_id
+            or not isinstance(member, discord.Member)
+        ):
+            raise Notice("Das Ticketsystem ist hier nicht verfügbar.")
+        allowed = (
+            member.get_role(self.admin.id) is not None
+            if isinstance(self.admin, discord.Role)
+            else member.id == self.admin.id
+        )
+        if not allowed:
+            raise Notice("Nur der konfigurierte Administrator darf Tickets schließen.")
+        channel = interaction.channel
+        row = self.db.execute(
+            "SELECT * FROM tickets WHERE guild_id=? AND channel_id=? AND message_id=?",
+            (self.guild_id, interaction.channel_id, message_id),
+        ).fetchone()
+        if (
+            row is None
+            or not isinstance(channel, discord.TextChannel)
+            or channel.category_id != self.cfg.ticket_category_id
+            or channel.id in (self.cfg.ticket_channel_id, self.cfg.archive_channel_id)
+        ):
+            raise Notice("Dieses Ticket ist bereits geschlossen oder gehört nicht zur Ticketkategorie.")
+        if channel.id in self.busy:
+            raise Notice("Dieses Ticket wird bereits geschlossen.")
+        return row
+
+    async def create_ticket(
+        self, member: discord.Member, subject: str, problem: str
+    ) -> discord.TextChannel:
+        guild = member.guild
+        category = guild.get_channel(self.cfg.ticket_category_id)
+        if guild.id != self.guild_id or not isinstance(category, discord.CategoryChannel):
+            raise Notice("Die Ticketkategorie ist nicht verfügbar.")
+        if isinstance(self.admin, discord.Role) and guild.get_role(self.admin.id) is None:
+            raise Notice("Die Administratorrolle fehlt. Bitte informiere das Team.")
+        access = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True
+        )
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            member: access,
+            self.admin: access,
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                embed_links=True,
+                read_message_history=True,
+                manage_channels=True,
+            ),
+        }
+        number = self.db.execute(
+            "INSERT INTO tickets (guild_id,owner_id) VALUES (?,?)", (guild.id, member.id)
+        ).lastrowid
+        channel = None
+        try:
+            channel = await category.create_text_channel(
+                f"ticket-{number:04d}", overwrites=overwrites, reason=f"Ticket #{number:04d} erstellen"
+            )
+            view = TicketView()
+            msg = await channel.send(
+                embed=ticket_embed(number, member.id, subject, problem),
+                view=view,
+                nonce=f"open:{channel.id}",
+            )
+            # setup_hook hat den Callback für alle Tickets registriert. Die einzelne
+            # View würde bei gelöschten Kanälen sonst bis zum Neustart im Speicher bleiben.
+            view.stop()
+            self.db.execute(
+                "UPDATE tickets SET channel_id=?, message_id=? WHERE number=?", (channel.id, msg.id, number)
+            )
+        except Exception:
+            # Nur die gerade fehlgeschlagene Kanalerstellung rückgängig machen.
+            if channel is not None:
+                try:
+                    await channel.delete(reason="Ticket konnte nicht eingerichtet werden")
+                except discord.HTTPException:
+                    LOG.error("Unvollständigen Ticketkanal %s manuell prüfen.", channel.id)
+            self.db.execute("DELETE FROM tickets WHERE number=?", (number,))
+            raise
+        return channel
+
+    async def finish_ticket(
+        self, interaction: discord.Interaction, message_id: int, subject: str = "", report: str = ""
+    ) -> None:
+        # Auch beim Absenden des Formulars prüfen, falls die Rolle inzwischen entzogen wurde.
+        row = self.check_ticket(interaction, message_id)
+        channel = interaction.channel
+        self.busy.add(channel.id)
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            archive = interaction.guild.get_channel(self.cfg.archive_channel_id)
+            if not isinstance(archive, discord.TextChannel):
+                raise Notice("Das Ticketarchiv ist nicht verfügbar. Der Kanal bleibt erhalten.")
+            if row["report_id"] is None:
+                report = field_value(report, "Abschlussbericht", 1000)
+                subject = field_value(subject, "Titel", 100)
+                embed = archive_embed(row, subject, interaction.user.id, report)
+                try:
+                    msg = await archive.send(embed=embed, nonce=f"arc:{channel.id}")
+                except discord.HTTPException as exc:
+                    raise Notice(
+                        f"Archivierung fehlgeschlagen (Discord {exc.code}). Das Ticket bleibt offen."
+                    ) from exc
+                # Die Bestätigung muss vor der unwiderruflichen Löschung dauerhaft vorliegen.
+                self.db.execute(
+                    "UPDATE tickets SET archive_id=?, report_id=? WHERE number=?",
+                    (archive.id, msg.id, row["number"]),
+                )
+            else:
+                if row["archive_id"] != archive.id:
+                    raise Notice("Der Archivkanal hat sich geändert. Bitte den bisherigen Bericht prüfen.")
+                try:
+                    msg = await archive.fetch_message(row["report_id"])
+                except discord.NotFound as exc:
+                    if exc.code != 10008:
+                        raise
+                    self.db.execute(
+                        "UPDATE tickets SET archive_id=NULL, report_id=NULL WHERE number=?",
+                        (row["number"],),
+                    )
+                    raise Notice(
+                        "Der Archivbericht fehlt. Bitte erneut schließen und einen Bericht eingeben."
+                    ) from exc
+                if msg.author.id != self.user.id or not msg.embeds:
+                    raise Notice(
+                        "Der Abschlussbericht lässt sich nicht bestätigen. Der Kanal bleibt erhalten."
+                    )
+
+            await interaction.edit_original_response(
+                content="Bericht archiviert. Der Ticketkanal wird gelöscht."
+            )
+            try:
+                await channel.delete(
+                    reason=f"Ticket #{row['number']:04d} abgeschlossen durch {interaction.user.id}"
+                )
+            except discord.HTTPException as exc:
+                raise Notice(
+                    f"Bericht archiviert. Löschen fehlgeschlagen (Discord {exc.code}). "
+                    "Prüfe die Kanalrechte und klicke erneut auf „Ticket schließen“."
+                ) from exc
+            self.db.execute("DELETE FROM tickets WHERE number=?", (row["number"],))
+        finally:
+            self.busy.discard(channel.id)
+
+
+def main() -> int:
+    cfg = parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(name)s | %(message)s")
+    token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    if not token and sys.stdin.isatty():
+        token = getpass.getpass("Discord-Bot-Token (Eingabe unsichtbar): ").strip()
+    if not token:
+        LOG.error("Bitte DISCORD_BOT_TOKEN setzen oder den Bot im Terminal starten.")
+        return 2
+    try:
+        with closing(connect_db(cfg.database)) as db:
+            client = TicketBot(cfg, db)
+            client.run(token, log_handler=None)
+            return int(client.startup_failed)
+    except discord.LoginFailure:
+        LOG.error("Discord hat das Bot-Token abgelehnt. Bitte das Token prüfen.")
+    except sqlite3.Error as exc:
+        LOG.error("SQLite-Datei %s nicht verfügbar (%s).", cfg.database, type(exc).__name__)
+    except discord.HTTPException as exc:
+        LOG.error("%s", error_text(exc))
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
