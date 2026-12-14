@@ -1,4 +1,4 @@
-"""Discord-Tickets mit privatem Kanal und Abschlussbericht direkt vom Bot."""
+"""Discord-Tickets und lokale Weboberfläche für Nachrichten über das Botkonto."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from pathlib import Path
 
 import discord
 
+from webpanel import DEFAULT_HOST, DEFAULT_PORT, WebPanel, local_host
+
 LOG = logging.getLogger("tickets")
 PANEL_BUTTON_ID = "support:create:v1"
 PURPLE = 0x8556E9
@@ -28,6 +30,8 @@ class Config:
     archive_channel_id: int
     admin_id: int
     database: Path
+    web_host: str = DEFAULT_HOST
+    web_port: int = DEFAULT_PORT
 
 
 def parse_args(argv: list[str] | None = None) -> Config:
@@ -45,7 +49,26 @@ def parse_args(argv: list[str] | None = None) -> Config:
         default=Path(__file__).with_name("tickets.sqlite3"),
         help="SQLite-Datei für IDs und Ticketnummern",
     )
+    parser.add_argument(
+        "--web-host",
+        default=DEFAULT_HOST,
+        metavar="IP",
+        help="127.0.0.1 (Standard) oder die private IPv4-Adresse des Rechners im LAN",
+    )
+    parser.add_argument(
+        "--web-port",
+        type=int,
+        default=DEFAULT_PORT,
+        metavar="PORT",
+        help="Port der lokalen Webseite, 8080 als Standard, 0 zum Abschalten",
+    )
     args = parser.parse_args(argv)
+    if not 0 <= args.web_port <= 65535:
+        parser.error("--web-port muss zwischen 0 und 65535 liegen.")
+    try:
+        args.web_host = local_host(args.web_host)
+    except ValueError:
+        parser.error("--web-host muss 127.0.0.1 oder eine private IPv4-Adresse des Rechners sein.")
     ids = [v for k, v in vars(args).items() if k.endswith("_id")]
     if not all(0 < value < 2**63 for value in ids) or len(set(ids)) != 4:
         parser.error("Bitte vier unterschiedliche, positive Discord-IDs angeben.")
@@ -266,6 +289,7 @@ class TicketBot(discord.Client):
         self.busy: set[int] = set()
         self.init_lock = asyncio.Lock()
         self.startup_failed = False
+        self.web_panel = WebPanel(self, config.web_host, config.web_port)
 
     async def setup_hook(self):
         self.add_view(PanelView())
@@ -280,6 +304,23 @@ class TicketBot(discord.Client):
                 self.startup_failed = True
                 LOG.error("Start fehlgeschlagen. %s", error_text(exc))
                 await self.close()
+                return
+            try:
+                await self.web_panel.start()
+            except OSError as exc:
+                LOG.error(
+                    "Die Weboberfläche auf %s:%d konnte nicht starten (%s). "
+                    "Prüfe Adresse, Port und Webdateien. Das Ticketsystem läuft weiter.",
+                    self.cfg.web_host,
+                    self.cfg.web_port,
+                    exc,
+                )
+
+    async def close(self):
+        try:
+            await self.web_panel.stop()
+        finally:
+            await super().close()
 
     async def initialize(self):
         panel = self.get_channel(self.cfg.ticket_channel_id)

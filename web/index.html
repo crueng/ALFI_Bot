@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Nachricht verfassen</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/markdown.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3 3 10.4l7.5 3.1L13.6 21 21 3Zm0 0L10.5 13.5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M4 9a8.3 8.3 0 0 1 15.7-.5M20 15a8.3 8.3 0 0 1-15.7.5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-text" viewBox="0 0 24 24"><path d="M10 3 6 21M18 3l-4 18M4 9h17M3 15h17"/></symbol>
+    <symbol id="i-thread" viewBox="0 0 24 24"><path d="M5 4v9q0 3 3 3h12m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-voice" viewBox="0 0 24 24"><path d="M11 4 5 9H2v6h3l6 5zM15 8.5a5 5 0 0 1 0 7M18 5a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="i-stage" viewBox="0 0 24 24"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4"/></symbol>
+    <symbol id="i-news" viewBox="0 0 24 24"><path d="M3 9h5l12-5v15L8 14H3zM8 9v5M5 14l2 6h4l-2-5"/></symbol>
+    <symbol id="i-forum" viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2zM8 9h8M8 13h5"/></symbol>
+    <symbol id="i-media" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1"/><path d="m4 18 5-5 3 3 5-6 4 5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4 10 14M10 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.7 9a2.4 2.4 0 1 1 4.1 1.7L12 12.5V14m0 3v.1"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12 12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-spoiler" viewBox="0 0 24 24"><path d="m3 3 18 18M9 5.7q7-2 13 6.3a22 22 0 0 1-3.1 3.8M6 7.5A19 19 0 0 0 2 12q6 9 14 6M10 10a3 3 0 0 0 4 4"/></symbol>
+    <symbol id="i-heading" viewBox="0 0 24 24"><path d="M4 5v14M15 5v14M4 12h11m3 1 2-1v7"/></symbol>
+    <symbol id="i-quote" viewBox="0 0 24 24"><path d="M4 4v16M9 7h11M9 12h8M9 17h10"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M4 6h.1M4 12h.1M4 18h.1"/></symbol>
+    <symbol id="i-numbers" viewBox="0 0 24 24"><path d="M10 7h11M10 17h11M3 5l2-1v6M3 10h4M3 15c1-3 5-1 3 1l-3 4h4"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m9 15 6-6M7.5 11l-3 3a4.2 4.2 0 0 0 6 6l3-3M10.5 7l3-3a4.2 4.2 0 0 1 6 6l-3 3"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 6-5 6 5 6m10-12 5 6-5 6M14 4l-4 16"/></symbol>
+    <symbol id="i-block" viewBox="0 0 24 24"><path d="M9 4H7v5l-3 3 3 3v5h2M15 4h2v5l3 3-3 3v5h-2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  </svg>
+
+  <button id="shade" hidden aria-label="Kanalliste schließen"></button>
+  <aside id="rail" aria-label="Server und Kanäle">
+    <header class="server">
+      <div class="server-logo" id="serverLogo"><svg class="icon"><use href="#i-send"/></svg></div>
+      <strong id="serverName">Discord</strong>
+      <button class="icon-btn" id="refresh" title="Kanäle aktualisieren" aria-label="Kanäle aktualisieren"><svg class="icon"><use href="#i-sync"/></svg></button>
+      <button class="icon-btn mobile" id="dismiss" aria-label="Kanalliste schließen"><svg class="icon"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="search">
+      <svg class="icon"><use href="#i-search"/></svg>
+      <input id="query" type="search" placeholder="Kanal suchen" aria-label="Kanal suchen" autocomplete="off" spellcheck="false">
+      <kbd>/</kbd>
+    </div>
+    <nav id="channels" aria-label="Kanäle"></nav>
+    <footer class="identity">
+      <div class="presence"><div class="avatar" id="myAvatar"></div><i></i></div>
+      <div><strong id="botName">Bot</strong><small id="status" role="status">Verbinde …</small></div>
+    </footer>
+  </aside>
+
+  <main>
+    <header class="destination">
+      <button class="icon-btn mobile" id="menu" aria-label="Kanäle anzeigen" aria-controls="rail" aria-expanded="false"><svg class="icon"><use href="#i-menu"/></svg></button>
+      <span class="crumb" id="groupName"></span>
+      <svg class="icon crumb" id="divider"><use href="#i-next"/></svg>
+      <svg class="icon" id="currentType"><use href="#i-text"/></svg>
+      <strong id="current">Kanal auswählen</strong>
+      <a id="openChannel" class="quiet" href="#" target="_blank" rel="noopener noreferrer" aria-label="Kanal in Discord öffnen" title="Kanal in Discord öffnen" hidden><span>In Discord öffnen</span><svg class="icon"><use href="#i-open"/></svg></a>
+    </header>
+
+    <div class="page">
+      <div class="heading">
+        <h1 id="pageTitle">Nachricht verfassen</h1>
+        <button id="help" class="quiet" title="Markdown-Hilfe" aria-label="Markdown-Hilfe"><svg class="icon"><use href="#i-help"/></svg><span>Markdown-Hilfe</span></button>
+      </div>
+      <div id="notice" role="status" hidden></div>
+      <form id="composer" autocomplete="off">
+        <div id="forum" hidden>
+          <input id="subject" type="text" maxlength="100" placeholder="Titel des Beitrags" aria-label="Titel des Beitrags">
+          <select id="tag" aria-label="Tag des Beitrags"></select>
+        </div>
+        <div class="editor">
+          <div class="toolbar" role="group" aria-label="Text formatieren" id="tools"></div>
+          <textarea id="message" rows="8" maxlength="2000" placeholder="Schreibe eine Nachricht …" aria-label="Nachricht" disabled></textarea>
+          <div class="actions">
+            <span id="counter">0 / 2.000</span>
+            <span class="shortcut" aria-hidden="true"><kbd id="modKey">Strg</kbd><kbd>↵</kbd></span>
+            <button type="submit" class="primary" id="send" disabled>
+              <svg class="icon"><use href="#i-send"/></svg><span>Senden</span>
+            </button>
+          </div>
+        </div>
+      </form>
+      <div id="feedback" aria-live="polite" hidden></div>
+      <section class="preview" aria-label="Vorschau">
+        <h2><svg class="icon"><use href="#i-eye"/></svg>Vorschau</h2>
+        <div class="chat">
+          <div class="avatar" id="previewAvatar"></div>
+          <div class="bubble">
+            <div class="author"><strong id="previewName">Bot</strong><span>APP</span><time id="clock"></time></div>
+            <h3 id="postTitle" hidden></h3>
+            <div id="render" dir="auto"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="guide" aria-labelledby="how">
+    <div class="dialog-head"><h2 id="how">Discord-Markdown</h2><button class="icon-btn" data-close aria-label="Schließen"><svg class="icon"><use href="#i-x"/></svg></button></div>
+    <p>Markiere Text und nutze die Leiste oder tippe die Zeichen direkt ein.</p>
+    <dl id="syntax"></dl>
+    <p>Enter beginnt eine neue Zeile. Mit Strg + Enter oder ⌘ + Enter sendest du. Discord übernimmt die endgültige Darstellung. Erwähnungen lösen keine Pings aus.</p>
+  </dialog>
+  <dialog id="linkDialog" aria-labelledby="linkTitle">
+    <div class="dialog-head"><h2 id="linkTitle">Link einfügen</h2><button class="icon-btn" data-close aria-label="Schließen"><svg class="icon"><use href="#i-x"/></svg></button></div>
+    <form id="linkForm" autocomplete="off">
+      <label>Linktext<input id="linkLabel" required maxlength="2000"></label>
+      <label>Zieladresse<input id="linkUrl" type="url" required placeholder="https://" pattern="https?://.+" maxlength="2000"></label>
+      <button class="primary">Einfügen</button>
+    </form>
+  </dialog>
+</body>
+</html>
