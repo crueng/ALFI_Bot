@@ -1,4 +1,4 @@
-"""Discord-Tickets mit Webhook, privaten Kanälen und Abschlussbericht."""
+"""Discord-Tickets mit privatem Kanal und Abschlussbericht direkt vom Bot."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 import discord
 
 LOG = logging.getLogger("tickets")
-HOOK_NAME = "Ticket-Support"
+PANEL_BUTTON_ID = "support:create:v1"
 PURPLE = 0x8556E9
 GREEN = 0x20996B
 
@@ -57,10 +57,11 @@ def connect_db(path: Path) -> sqlite3.Connection:
     db = sqlite3.connect(path, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.executescript("""
-        CREATE TABLE IF NOT EXISTS panels (
-            channel_id INTEGER PRIMARY KEY,
-            webhook_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL
+        CREATE TABLE IF NOT EXISTS bot_panels (
+            channel_id INTEGER NOT NULL,
+            bot_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            PRIMARY KEY (channel_id, bot_id)
         );
         CREATE TABLE IF NOT EXISTS tickets (
             number INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,7 +152,7 @@ class PanelView(PersistentView):
         label="Ticket erstellen",
         emoji="🎫",
         style=discord.ButtonStyle.primary,
-        custom_id="support:create:v1",
+        custom_id=PANEL_BUTTON_ID,
     )
     async def create(self, interaction: discord.Interaction[TicketBot], button: discord.ui.Button):
         bot = interaction.client
@@ -293,7 +294,7 @@ class TicketBot(discord.Client):
         guild = panel.guild
         if category.guild.id != guild.id or archive.guild.id != guild.id:
             raise Notice("Ticketkanal, Kategorie und Archiv müssen zum selben Server gehören.")
-        require_permissions(panel, "view_channel", "manage_webhooks")
+        require_permissions(panel, "view_channel", "send_messages", "embed_links")
         require_permissions(category, "view_channel", "manage_channels")
         require_permissions(archive, "view_channel", "send_messages", "embed_links", "read_message_history")
         if archive.permissions_for(guild.default_role).view_channel:
@@ -314,38 +315,81 @@ class TicketBot(discord.Client):
 
         self.guild_id, self.admin = guild.id, admin
         self.panel_id = await self.publish_panel(panel)
+        await self.remove_legacy_panel(panel)
         kind = "Rolle" if isinstance(admin, discord.Role) else "Mitglied"
         LOG.info("Ticketsystem bereit auf Server %s. Administrator ist %s %s.", guild.id, kind, admin.id)
 
     async def publish_panel(self, channel: discord.TextChannel) -> int:
-        saved = self.db.execute("SELECT * FROM panels WHERE channel_id=?", (channel.id,)).fetchone()
-        hooks = await channel.webhooks()
-        # Nur den eigenen Webhook verwenden, niemals einen fremden mit gleichem Namen.
-        own = [
-            hook
-            for hook in hooks
-            if hook.type == discord.WebhookType.incoming
-            and hook.token
-            and hook.user
-            and hook.user.id == self.user.id
-        ]
-        hook = next((h for h in own if saved and h.id == saved["webhook_id"]), None)
-        if hook is None:
-            hook = next((h for h in own if h.name == HOOK_NAME), None)
-        if hook is None:
-            hook = await channel.create_webhook(name=HOOK_NAME, reason="Ticketformular")
-
+        """Eine Nachricht pro Kanal und Bot-Konto. Discord zeigt das aktuelle Botprofil."""
+        key = (channel.id, self.user.id)
+        saved = self.db.execute(
+            "SELECT message_id FROM bot_panels WHERE channel_id=? AND bot_id=?", key
+        ).fetchone()
         embed, view = panel_embed(), PanelView()
-        if saved and saved["webhook_id"] == hook.id:
+        if saved:
+            existing = channel.get_partial_message(saved["message_id"])
             try:
-                msg = await hook.edit_message(saved["message_id"], embed=embed, view=view)
-                return msg.id
+                await existing.edit(embed=embed, view=view)
+                return existing.id
             except discord.NotFound as exc:
                 if exc.code != 10008:  # Nur eine gelöschte Nachricht ersetzen.
                     raise
-        msg = await hook.send(embed=embed, view=view, wait=True)
-        self.db.execute("INSERT OR REPLACE INTO panels VALUES (?, ?, ?)", (channel.id, hook.id, msg.id))
+        msg = await channel.send(embed=embed, view=view)
+        self.db.execute(
+            "INSERT OR REPLACE INTO bot_panels (channel_id, bot_id, message_id) VALUES (?, ?, ?)",
+            (*key, msg.id),
+        )
         return msg.id
+
+    async def remove_legacy_panel(self, channel: discord.TextChannel) -> None:
+        """Beim Upgrade nur die bekannte alte Ticketnachricht entfernen. Der Webhook bleibt bestehen."""
+        if not self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='panels'"
+        ).fetchone():
+            return
+        saved = self.db.execute(
+            "SELECT webhook_id, message_id FROM panels WHERE channel_id=?", (channel.id,)
+        ).fetchone()
+        if not saved:
+            return
+
+        old_id = saved["message_id"]
+        warning = "Bitte die alte Ticketnachricht %s bei Bedarf manuell aus Kanal %s entfernen."
+        try:
+            hook = await self.fetch_webhook(saved["webhook_id"])
+            if (
+                hook.id != saved["webhook_id"]
+                or not hook.user
+                or hook.user.id != self.user.id
+                or hook.channel_id != channel.id
+                or hook.guild_id != channel.guild.id
+                or not hook.token
+            ):
+                LOG.warning(warning, old_id, channel.id)
+                return
+            old = await hook.fetch_message(old_id)
+            is_panel = any(
+                getattr(item, "custom_id", None) == PANEL_BUTTON_ID
+                for row in getattr(old, "components", ())
+                for item in getattr(row, "children", ())
+            )
+            if (
+                old.id != old_id
+                or old.webhook_id != hook.id
+                or old.channel.id != channel.id
+                or not is_panel
+            ):
+                LOG.warning(warning, old_id, channel.id)
+                return
+            await hook.delete_message(old_id)
+        except discord.NotFound as exc:
+            if exc.code != 10008:
+                LOG.warning(warning, old_id, channel.id)
+                return
+        except (discord.HTTPException, OSError, asyncio.TimeoutError):
+            LOG.warning(warning, old_id, channel.id)
+            return
+        self.db.execute("DELETE FROM panels WHERE channel_id=? AND message_id=?", (channel.id, old_id))
 
     def check_panel(self, interaction, message_id: int) -> None:
         if (
